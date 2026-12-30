@@ -235,15 +235,18 @@ def expired(store: str) -> StoreError:
 
 from handle_mcp.stores.bilkatogo import BilkaStore
 from handle_mcp.stores.nemlig import NemligStore
+from handle_mcp.stores.netto import NettoStore
 from handle_mcp.stores.rema1000 import Rema1000Store
 
 STORES: dict[str, type[Store]] = {
     "nemlig": NemligStore,
     "bilkatogo": BilkaStore,
     "rema1000": Rema1000Store,
+    "netto": NettoStore,
 }
 LABELS = {
     "nemlig": "nemlig.com",
     "bilkatogo": "BilkaToGo",
     "rema1000": "REMA 1000",
+    "netto": "Netto",
 }  # as a human reads them

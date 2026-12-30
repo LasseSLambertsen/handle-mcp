@@ -6,6 +6,8 @@
     handle-mcp login nemlig --from-env  reads HANDLE_NEMLIG_EMAIL/_PASSWORD, logs in, saves the
                                         session in ~/.config/handle-mcp/nemlig.json (chmod 600).
                                         For a headless machine or an AI agent with no terminal.
+    handle-mcp login netto --app        logs in on Salling Group's own page in a browser
+                                        (OAuth2 with PKCE); handle-mcp never sees the password
     handle-mcp logout nemlig            removes the login from the keychain and the file
     handle-mcp telemetry on|off|status  anonymous usage counts: off until you say yes (ADR 0014)
 
@@ -60,12 +62,19 @@ def run(args: list[str]) -> int:
     if args[:1] == ["telemetry"]:
         return _telemetry(args[1:])
     from_env = "--from-env" in args
-    args = [a for a in args if a != "--from-env"]
-    if args == ["login"] and not from_env and tui.fancy():
+    app = "--app" in args
+    args = [a for a in args if a not in ("--from-env", "--app")]
+    if args == ["login"] and not from_env and not app and tui.fancy():
         return _login_picked()
-    if len(args) != 2 or args[0] not in ("login", "logout") or args[1] not in registry.STORES:
+    if (
+        len(args) != 2
+        or args[0] not in ("login", "logout")
+        or args[1] not in registry.STORES
+        or (app and (args != ["login", "netto"] or from_env))
+    ):
         _say(
             "Brug: handle-mcp login <butik> [--from-env]  eller  handle-mcp logout <butik>\n"
+            "Netto+ i browseren: handle-mcp login netto --app\n"
             f"Butikker: {known}\n"
             "Uden terminal: sæt HANDLE_<BUTIK>_EMAIL og HANDLE_<BUTIK>_PASSWORD, kør med --from-env\n"
             "Anonym tælling: handle-mcp telemetry on|off|status"
@@ -76,6 +85,11 @@ def run(args: list[str]) -> int:
         return _logout(store)
     if from_env:
         return _login_from_env(store)
+    if app or store == "netto":  # Netto+ has no password login here, only --app
+        code = _login_app(store)
+        if code == 0:
+            _ask_telemetry()
+        return min(code, 1)
     fancy = tui.fancy()  # a real terminal gets the logo, frames and arrow keys; the words stay
     if fancy:
         tui.banner(store)
@@ -97,7 +111,7 @@ def _login_picked() -> int:
         return 1
     codes: list[int] = []
     for store in picked:
-        codes.append(_login(store, fancy=True))
+        codes.append(_login_app(store) if store == "netto" else _login(store, fancy=True))
         if codes[-1] == LEFT:  # Ctrl-C or nothing typed: the human is done, ask for no more
             break
     if 0 in codes:
@@ -142,6 +156,37 @@ def _login(store: str, fancy: bool) -> int:
         return 1
     text = f"Logget ind på {store}. Sessionen er gemt i nøgleringen. Kodeordet er ikke gemt."
     tui.done(text) if fancy else _say(text)
+    return 0
+
+
+def _login_app(store: str) -> int:
+    """App login (Netto): the store prompts on this terminal, the password is typed
+    only on the store's own page. No keychain (a headless box): the config file."""
+    instance = registry.STORES[store]()
+    try:
+        email = asyncio.run(instance.login_app())  # type: ignore[attr-defined]
+        asyncio.run(instance.get_cart())  # read the list back: the login really works
+    except registry.StoreError as exc:
+        _say(f"Login blev ikke gemt: {exc}\nEt tidligere gemt login er uændret.")
+        return 1
+    session = instance.session()
+    if not session:
+        _say("Login blev ikke gemt: ingen session. Et tidligere gemt login er uændret.")
+        return 1
+    try:
+        registry.keychain_set(store, email, session)
+    except Exception as exc:  # noqa: BLE001  the Windows backend raises its own type
+        try:
+            path = registry.config_set(store, email, session)
+        except OSError as file_exc:
+            _say(f"Kunne ikke gemme sessionen ({type(file_exc).__name__}). Intet er gemt.")
+            return 1
+        _say(
+            f"Logget ind på {store}. Nøgleringen virkede ikke ({type(exc).__name__}), "
+            f"så sessionen er gemt i {path} (kun du kan læse den). Kodeordet er ikke gemt."
+        )
+        return 0
+    _say(f"Logget ind på {store}. Sessionen er gemt i nøgleringen. Kodeordet er ikke gemt.")
     return 0
 
 

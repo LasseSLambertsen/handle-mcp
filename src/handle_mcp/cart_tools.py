@@ -60,7 +60,9 @@ Quantities = Annotated[
 async def get_cart(
     store: Annotated[
         str | None,
-        Field(description='One store: "nemlig", "bilkatogo" or "rema1000". Leave out for all.'),
+        Field(
+            description='One store: "nemlig", "bilkatogo", "rema1000" or "netto". Leave out for all.'
+        ),
     ] = None,
 ) -> dict:
     """Show the cart as it is now: lines, fees, total, whether the minimum order is met and `url`, the
