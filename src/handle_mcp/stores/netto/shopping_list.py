@@ -55,26 +55,38 @@ class NettoListMixin:
     _write_lock: asyncio.Lock
 
     async def _items(self, list_id: str) -> list[dict]:
-        resp = await request(
-            self._client,
-            "GET",
-            f"{FIRESTORE}/{list_id}/listItems",
-            "Netto",
-            params={"pageSize": 200},
-        )
-        if resp.status_code != 200:
-            raise StoreError(f"Netto-listen svarer {resp.status_code}. Prøv igen senere.")
-        try:
-            docs = resp.json().get("documents") or []
-        except ValueError as exc:
-            raise StoreError(
-                "Netto-listen svarer ikke med data. API'et kan have ændret sig."
-            ) from exc
-        return [d for d in docs if isinstance(d, dict) and isinstance(d.get("fields"), dict)]
+        docs: list[dict] = []
+        token = None
+        for _ in range(50):  # follow nextPageToken; 50 pages is far beyond a list
+            params: dict[str, Any] = {"pageSize": 200}
+            if token:
+                params["pageToken"] = token
+            resp = await request(
+                self._client, "GET", f"{FIRESTORE}/{list_id}/listItems", "Netto", params=params
+            )
+            if resp.status_code != 200:
+                raise StoreError(f"Netto-listen svarer {resp.status_code}. Prøv igen senere.")
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise StoreError(
+                    "Netto-listen svarer ikke med data. API'et kan have ændret sig."
+                ) from exc
+            docs += [
+                d
+                for d in data.get("documents") or []
+                if isinstance(d, dict) and isinstance(d.get("fields"), dict)
+            ]
+            token = data.get("nextPageToken")
+            if not token:
+                break
+        return docs
 
-    async def _write_doc(self, method: str, url: str, body: dict | None = None) -> None:
+    async def _write_doc(
+        self, method: str, url: str, body: dict | None = None, ok: tuple[int, ...] = ()
+    ) -> None:
         resp = await request(self._client, method, url, "Netto", json=body)
-        if resp.status_code not in (200, 201):
+        if resp.status_code not in (200, 201, *ok):
             raise StoreError(f"Netto afviste ændringen af listen ({resp.status_code}).")
         await asyncio.sleep(PAUSE)
 
@@ -98,12 +110,15 @@ class NettoListMixin:
             name = str(_field(fields, "itemName") or "")
             line = lines.setdefault(pid, CartLine(pid, name, 0, Decimal(0)))
             line.quantity += _qty(fields)
+        unpriced = 0
         if lines:  # one search prices the whole list
             prices = {p.id: p for p in await self._by_ids(list(lines))}  # type: ignore[attr-defined]
             for pid, line in lines.items():
                 if product := prices.get(pid):
                     line.name = product.name or line.name
                     line.line_total = product.price * line.quantity
+                else:  # no price in the index: 0.00 must not pass as free
+                    unpriced += 1
         total = sum((line.line_total for line in lines.values()), Decimal(0))
         cart = Cart(self.name, list(lines.values()), total, {}, total, delivery_mode="pickup")
         cart.warnings.append(IS_LIST)
@@ -111,15 +126,24 @@ class NettoListMixin:
             cart.warnings.append(
                 f"{texts} linje(r) på listen er tekst uden pris og er ikke med i summen."
             )
+        if unpriced:
+            cart.warnings.append(
+                f"{unpriced} vare(r) på listen har ingen pris hos Netto og er ikke med i summen."
+            )
         return cart
 
     async def set_quantities(self, items: dict[str, int]) -> list[QuantityResult]:
         """Absolute amounts on the list; 0 removes. Read back and compared.
-        Never orders or pays."""
+        Never orders or pays. One bad product is reported on its own line and
+        does not stop the rest, as in REMA."""
+        failed: dict[str, str] = {}
         async with self._write_lock:
-            applied = await self._apply(items)
+            applied = await self._apply(items, failed)
         out = []
         for pid, n in items.items():
+            if pid in failed:
+                out.append(QuantityResult(pid, n, applied.get(pid), False, failed[pid]))
+                continue
             got = applied.get(pid, 0)
             ok = got == n
             out.append(
@@ -129,7 +153,23 @@ class NettoListMixin:
             )
         return out
 
-    async def _apply(self, want: dict[str, int]) -> dict[str, int]:
+    async def _resolve(self, want: dict[str, int]) -> dict[str, str]:
+        """Receipt lines carry an EAN, the list needs the Algolia id: map the
+        barcodes among the asked ids to product ids (identity for the rest)."""
+        eans = [pid for pid in want if pid.isdigit() and len(pid) >= 8]
+        if not eans:
+            return {}
+        try:
+            found = await self._by_eans(eans)  # type: ignore[attr-defined]
+        except StoreError:
+            return {}
+        return {p.ean: p.id for p in found if p.ean and p.ean in eans}
+
+    async def _apply(self, want: dict[str, int], failed: dict[str, str]) -> dict[str, int]:
+        resolved = await self._resolve(want)
+        # Work in product ids; report back in the ids that were asked for.
+        ask = {resolved.get(pid, pid): n for pid, n in want.items()}
+        back = {resolved.get(pid, pid): pid for pid in want}
         list_id = await self.list_id()  # type: ignore[attr-defined]
         docs = await self._items(list_id)
         by_pid: dict[str, list[dict]] = {}
@@ -141,26 +181,39 @@ class NettoListMixin:
         # except a line brought back for a product asked for again.
         reused = {
             id(by_pid[pid][0])
-            for pid, n in want.items()
+            for pid, n in ask.items()
             if n
             and by_pid.get(pid)
             and all(_field(d["fields"], "checked") is True for d in by_pid[pid])
         }
         for doc in docs:
             if _field(doc["fields"], "checked") is True and id(doc) not in reused:
-                await self._delete(list_id, doc)
+                try:
+                    await self._delete(list_id, doc)
+                except StoreError:
+                    pass  # cleanup must not stop the changes asked for
         products = {}
-        missing = [pid for pid, n in want.items() if n and not by_pid.get(pid)]
+        missing = [pid for pid, n in ask.items() if n and not by_pid.get(pid)]
         if missing:
-            products = {p.id: p for p in await self._by_ids(missing)}  # type: ignore[attr-defined]
-        for pid, n in want.items():
-            await self._reconcile(list_id, pid, n, by_pid.get(pid, []), products.get(pid))
+            try:
+                products = {p.id: p for p in await self._by_ids(missing)}  # type: ignore[attr-defined]
+            except StoreError as exc:
+                for pid in missing:
+                    failed[back[pid]] = str(exc)
+        for pid, n in ask.items():
+            if back[pid] in failed:
+                continue
+            try:
+                await self._reconcile(list_id, pid, n, by_pid.get(pid, []), products.get(pid))
+            except StoreError as exc:  # one bad product: noted, the rest goes on
+                failed[back[pid]] = str(exc)
         applied: dict[str, int] = {}
         for doc in await self._items(list_id):
             fields = doc["fields"]
             pid = _field(fields, "algoliaObjectId")
             if isinstance(pid, str) and pid and _field(fields, "checked") is not True:
-                applied[pid] = applied.get(pid, 0) + _qty(fields)
+                asked = back.get(pid, pid)
+                applied[asked] = applied.get(asked, 0) + _qty(fields)
         return applied
 
     async def _delete(self, list_id: str, doc: dict) -> None:
@@ -208,6 +261,7 @@ class NettoListMixin:
             "POST",
             f"{FIRESTORE}/{list_id}/listItems?documentId={item_id}",
             {"fields": fields},
+            ok=(409,),  # the create landed but its answer was lost: it is there
         )
 
     async def _patch(self, list_id: str, doc: dict, fields: dict) -> None:

@@ -81,16 +81,34 @@ class NettoReceiptsMixin:
         detail = data[0] if isinstance(data, list) and data else None
         if not isinstance(detail, dict):
             raise StoreError(f"Fandt ikke kvitteringen {order_id} hos Netto.")
+        items = [i for i in detail.get("lineItems") or [] if isinstance(i, dict)]
+        # A receipt line carries an EAN; set_cart_quantities needs the Algolia
+        # id, so look the barcodes up in one search (unfound keep their EAN,
+        # which set_quantities resolves the same way).
+        eans = [str(i["ean"]) for i in items if i.get("ean")]
+        by_ean: dict[str, str] = {}
+        if eans:
+            try:
+                by_ean = {
+                    p.ean: p.id
+                    for p in await self._by_eans(eans)
+                    if p.ean  # type: ignore[attr-defined]
+                }
+            except StoreError:
+                by_ean = {}
         lines = []
-        for item in detail.get("lineItems") or []:
-            if not isinstance(item, dict):
-                continue
+        for item in items:
             qty = item.get("qtyInSalesUnit")
+            ean = str(item.get("ean") or "")
             lines.append(
                 CartLine(
-                    product_id=str(item.get("ean") or item.get("articleNumber") or ""),
+                    product_id=by_ean.get(ean) or ean or str(item.get("articleNumber") or ""),
                     name=str(item.get("articleDescription") or ""),
-                    quantity=int(qty) if isinstance(qty, (int, float)) and qty else 1,
+                    # Weighed goods carry a fractional qty (0,5 kg): that is one
+                    # pack to buy again, never 0.
+                    quantity=max(1, int(qty + 0.5))
+                    if isinstance(qty, (int, float)) and qty > 0
+                    else 1,
                     line_total=_money(item.get("salesPrice")),
                 )
             )

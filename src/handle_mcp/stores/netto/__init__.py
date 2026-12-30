@@ -147,15 +147,20 @@ class NettoStore(NettoAuthMixin, NettoListMixin, NettoReceiptsMixin):
         category: str | None = None,
         offset: int = 0,
         ids: list[str] | None = None,
+        eans: list[str] | None = None,
     ) -> list[Product]:
         filters = []
         if offers:
-            filters.append(f"isInOffer:{STORE_ID}")
+            # isInOffer:<store> matches nothing in the live index; the leaflet
+            # flag and the Netto+ offer flag are what the app shows as offers.
+            filters.append("(isInCurrentLeaflet:true OR cpOffer:true)")
         if category:
             names = OFFER_CATEGORIES[category]
             filters.append("(" + " OR ".join(f'categories.lvl0:"{n}"' for n in names) + ")")
         if ids:
             filters.append("(" + " OR ".join(f"objectID:{i}" for i in ids) + ")")
+        if eans:
+            filters.append("(" + " OR ".join(f"gtin:{e}" for e in eans) + ")")
         params = urlencode(
             {
                 "query": query,
@@ -187,6 +192,10 @@ class NettoStore(NettoAuthMixin, NettoListMixin, NettoReceiptsMixin):
 
     async def _by_ids(self, ids: list[str]) -> list[Product]:
         return await self._algolia("", len(ids), ids=ids) if ids else []
+
+    async def _by_eans(self, eans: list[str]) -> list[Product]:
+        """Products by barcode: a receipt line's EAN to the id the list needs."""
+        return await self._algolia("", len(eans), eans=eans) if eans else []
 
     async def terms(self) -> StoreTerms:
         return StoreTerms(

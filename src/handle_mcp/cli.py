@@ -83,6 +83,9 @@ def run(args: list[str]) -> int:
     command, store = args
     if command == "logout":
         return _logout(store)
+    if from_env and store == "netto":  # no password login there: it can never work
+        _say("Netto+ har intet kodeords-login her. Kør: handle-mcp login netto --app")
+        return 2
     if from_env:
         return _login_from_env(store)
     if app or store == "netto":  # Netto+ has no password login here, only --app
@@ -163,9 +166,16 @@ def _login_app(store: str) -> int:
     """App login (Netto): the store prompts on this terminal, the password is typed
     only on the store's own page. No keychain (a headless box): the config file."""
     instance = registry.STORES[store]()
+
+    async def login_and_check() -> str:
+        email = await instance.login_app()  # type: ignore[attr-defined]
+        await instance.get_cart()  # read the list back: the login really works
+        return email
+
     try:
-        email = asyncio.run(instance.login_app())  # type: ignore[attr-defined]
-        asyncio.run(instance.get_cart())  # read the list back: the login really works
+        # One event loop for both steps: a second asyncio.run on the same httpx
+        # client can crash with "Event loop is closed" and lose the login.
+        email = asyncio.run(login_and_check())
     except registry.StoreError as exc:
         _say(f"Login blev ikke gemt: {exc}\nEt tidligere gemt login er uændret.")
         return 1
@@ -175,6 +185,11 @@ def _login_app(store: str) -> int:
         return 1
     try:
         registry.keychain_set(store, email, session)
+        saved = registry.keychain_get(store)
+        if not saved or saved.get("session") != session:
+            # The keychain took the write but reads back something else (the old
+            # login): say so instead of reporting a login that is not in use.
+            raise registry.StoreError("nøgleringen læser det gamle login tilbage")
     except Exception as exc:  # noqa: BLE001  the Windows backend raises its own type
         try:
             path = registry.config_set(store, email, session)
@@ -185,6 +200,16 @@ def _login_app(store: str) -> int:
             f"Logget ind på {store}. Nøgleringen virkede ikke ({type(exc).__name__}), "
             f"så sessionen er gemt i {path} (kun du kan læse den). Kodeordet er ikke gemt."
         )
+        try:
+            shadowed = registry.keychain_get(store) is not None
+        except Exception:  # noqa: BLE001  a broken entry shadows the file too
+            shadowed = True
+        if shadowed:  # load_login reads the keychain first
+            _say(
+                f"OBS: nøgleringen har også et login til {store}, og det vinder over filen. "
+                f"Fjern det med: handle-mcp logout {store}, og log så ind igen."
+            )
+            return 1
         return 0
     _say(f"Logget ind på {store}. Sessionen er gemt i nøgleringen. Kodeordet er ikke gemt.")
     return 0

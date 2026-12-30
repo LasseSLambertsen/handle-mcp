@@ -75,7 +75,7 @@ def code_from_callback(url: str) -> str:
     fragment, not the query. Only the code is taken; an id_token in the same URL
     is ignored, and the human is told to send the code alone."""
     parsed = urlparse(url.strip())
-    for part in (parsed.fragment, parsed.query):
+    for part in (parsed.fragment, parsed.query, url.strip()):  # or just "code=…" pasted alone
         code = (parse_qs(part).get("code") or [""])[0]
         if code:
             return code
@@ -122,11 +122,14 @@ class NettoAuthMixin:
         except ValueError:
             data = {}
         if resp.status_code != 200 or not isinstance(data, dict) or not data.get("access_token"):
-            raise (
-                _expired()
-                if form.get("grant_type") == "refresh_token"
-                else StoreError(
-                    f"Netto-login fejlede ({resp.status_code}). Prøv igen: handle-mcp login netto --app"
+            if form.get("grant_type") == "refresh_token" and resp.status_code in (400, 401):
+                raise _expired()  # only a refusal is an expired login, not a 429/503
+            raise StoreError(
+                f"Netto-login svarer {resp.status_code}. Prøv igen om lidt"
+                + (
+                    "."
+                    if form.get("grant_type") == "refresh_token"
+                    else ": handle-mcp login netto --app"
                 )
             )
         return data
@@ -151,7 +154,7 @@ class NettoAuthMixin:
         _say("Åbn denne adresse i din browser og log ind på Netto+ (kodeordet skriver")
         _say("du kun på Salling Groups egen side, aldrig her):")
         _say(login_url(email, verifier, nonce))
-        pasted = _ask("Indsæt adressen, du ender på (kun code=…-delen er nok): ")
+        pasted = _ask("Indsæt adressen, du ender på (kun code=…-delen er nok, og sikrest på Mac): ")
         code = code_from_callback(pasted)
         data = await self._token_call(
             {
@@ -240,34 +243,60 @@ class NettoAuthMixin:
             "X-OperationTraceId": "OT-" + secrets.token_hex(8),
         }
 
+    def _load_saved(self) -> bool:
+        """Take the saved login when it holds another refresh token than memory:
+        another handle-mcp may have logged in or refreshed first, and Netto
+        rotates the refresh token, so ours would be spent. Env vars never count
+        for Netto (no password login here), so they cannot hide a saved login."""
+        try:
+            login = load_login(self.name, env=False)
+        except StoreError:
+            return False
+        session = login.get("session")
+        if not isinstance(session, dict) or not session.get("access_token"):
+            return False
+        if self._session and session.get("refresh_token") == self._session.get("refresh_token"):
+            return False
+        self._email = login["email"]
+        self._session = {str(k): str(v) for k, v in session.items()}
+        return True
+
     async def _ensure(self) -> dict[str, str]:
         """The saved session, loaded once. Search needs no login; the list does."""
         async with self._auth_lock:
-            if self._session is None:
-                login = load_login(self.name)
-                session = login.get("session")
-                if not isinstance(session, dict) or not session.get("access_token"):
-                    raise StoreError(
-                        "Netto-login mangler. Kør i en terminal: handle-mcp login netto --app"
-                    )
-                self._email = login["email"]
-                self._session = {str(k): str(v) for k, v in session.items()}
+            if self._session is None and not self._load_saved():
+                raise StoreError(
+                    "Netto-login mangler. Kør i en terminal: handle-mcp login netto --app"
+                )
+            assert self._session is not None
             return self._session
 
-    async def _refresh(self) -> None:
-        session = await self._ensure()
-        refresh = session.get("refresh_token")
-        if not refresh:
-            raise _expired()
-        data = await self._token_call(
-            {
-                "refresh_token": refresh,
-                "grant_type": "refresh_token",
-                "client_id": CLIENT_ID,
-            }
-        )
-        self._keep(data)
-        save_session(self.name, self._email, self.session() or {})
+    async def _refresh(self, used: str | None = None) -> None:
+        """Refresh once, under the lock: parallel calls with an expired token
+        must not both spend the same rotating refresh token. `used` is the
+        access token that just got a 401; if it has already changed (another
+        call or another process refreshed), there is nothing to do."""
+        async with self._auth_lock:
+            if self._session is None:
+                self._load_saved()
+            self._load_saved()  # a newer saved session wins over memory
+            session = self._session
+            if not session:
+                raise _expired()
+            if used is not None and session.get("access_token") != used:
+                return
+            refresh = session.get("refresh_token")
+            if not refresh:
+                raise _expired()
+            data = await self._token_call(
+                {
+                    "refresh_token": refresh,
+                    "grant_type": "refresh_token",
+                    "client_id": CLIENT_ID,
+                }
+            )
+            self._keep(data)
+            save_session(self.name, self._email, self.session() or {}, env=False)
 
     async def _club(
         self, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None
@@ -276,6 +305,7 @@ class NettoAuthMixin:
         A body means POST, no body means GET (receipts)."""
         await self._ensure()
         for fresh in (False, True):
+            used = (self._session or {}).get("access_token")
             resp = await request(
                 self._client,
                 "POST" if body is not None else "GET",
@@ -286,7 +316,7 @@ class NettoAuthMixin:
                 headers=self._headers(),
             )
             if resp.status_code == 401 and not fresh:
-                await self._refresh()
+                await self._refresh(used)
                 continue
             if resp.status_code != 200:
                 raise StoreError(f"Netto afviste kaldet ({resp.status_code}). Prøv igen senere.")
@@ -301,6 +331,6 @@ class NettoAuthMixin:
         shared = session.get("shared_list_id")
         if not shared:  # an older saved login without a list: make one, then save it
             await self._share()
-            save_session(self.name, self._email, self.session() or {})
+            save_session(self.name, self._email, self.session() or {}, env=False)
             shared = (self._session or {})["shared_list_id"]
         return shared
