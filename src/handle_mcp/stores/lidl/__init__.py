@@ -12,9 +12,9 @@ The limits are honest ones: only the first rendered page (up to 48 tiles),
 only the assortment lidl.dk publishes (weekly offers and selected permanent
 lines, not the whole shelf), and national prices. The human's store is
 Aabybro (Vestergade 2), a small store that does not carry every line, so a
-product here is not a promise it is on that shelf. There is no cart: the
-Lidl Plus shopping list is phase 3, uninvestigated, so cart methods raise
-NotImplementedError. Receipts are phase 2 (auth.py, receipts.py).
+product here is not a promise it is on that shelf. The cart is the Lidl
+Plus shopping list (phase 3, shopping_list.py). Receipts are phase 2
+(auth.py, receipts.py).
 """
 
 from __future__ import annotations
@@ -32,12 +32,10 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from handle_mcp.models import (
-    Cart,
     DeliveryInfo,
     DeliverySlot,
     Product,
     ProductNutrition,
-    QuantityResult,
     Recipe,
     RecipeDetails,
     StoreTerms,
@@ -47,11 +45,13 @@ from handle_mcp.stores import StoreError
 from handle_mcp.stores._http import request
 from handle_mcp.stores.lidl.auth import LidlAuthMixin
 from handle_mcp.stores.lidl.receipts import LidlReceiptsMixin
+from handle_mcp.stores.lidl.shopping_list import LidlListMixin
 
 SEARCH_PAGE = "https://www.lidl.dk/q/search"
 STORE_NAME = "Lidl Aabybro (Vestergade 2)"
 NOTE = (
-    "Lidl har ingen hjemlevering og ingen kurv her: du handler og betaler selv i "
+    "Lidl har ingen hjemlevering: kurven er din indkøbsliste i Lidl Plus-appen, "
+    "og du handler og betaler selv i "
     "butikken (Aabybro, Vestergade 2). Priserne er lidl.dk's nationale priser for "
     "ugens tilbud og udvalgte faste varer, ikke hele sortimentet, og Aabybro er en "
     "lille butik, som ikke fører alle varer."
@@ -180,15 +180,17 @@ def parse_page(page: str) -> list[Product]:
     return products
 
 
-class LidlStore(LidlAuthMixin, LidlReceiptsMixin):
+class LidlStore(LidlAuthMixin, LidlReceiptsMixin, LidlListMixin):
     name = "lidl"
-    cart_page = "https://www.lidl.dk/"  # no cart; the store page is the link
+    cart_page = "https://www.lidl.dk/"  # the list lives in the app; the store page is the link
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._client = client or httpx.AsyncClient(timeout=20)
         self._session: dict[str, str] | None = None
         self._email = ""
         self._auth_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._known: dict[str, Product] = {}
 
     async def _page(self, query: str) -> list[Product]:
         url = f"{SEARCH_PAGE}?{urlencode({'q': query})}"
@@ -201,7 +203,9 @@ class LidlStore(LidlAuthMixin, LidlReceiptsMixin):
         return products
 
     async def search(self, query: str, limit: int = 10) -> list[Product]:
-        return (await self._page(query))[:limit]
+        found = (await self._page(query))[:limit]
+        self._known.update({p.id: p for p in found})
+        return found
 
     async def offers(
         self, limit: int = 25, category: str | None = None, offset: int = 0
@@ -214,7 +218,9 @@ class LidlStore(LidlAuthMixin, LidlReceiptsMixin):
             offers = [
                 p for p in offers if p.category and any(w in p.category.lower() for w in words)
             ]
-        return offers[offset : offset + limit]
+        page = offers[offset : offset + limit]
+        self._known.update({p.id: p for p in page})
+        return page
 
     async def terms(self) -> StoreTerms:
         return StoreTerms(
@@ -229,12 +235,6 @@ class LidlStore(LidlAuthMixin, LidlReceiptsMixin):
         return DeliveryInfo(
             store=self.name, note=NOTE, delivery_mode="pickup", pickup_store=STORE_NAME
         )
-
-    async def get_cart(self) -> Cart:
-        raise NotImplementedError
-
-    async def set_quantities(self, items: dict[str, int]) -> list[QuantityResult]:
-        raise NotImplementedError
 
     async def delivery_slots(self, days: int = 7) -> list[DeliverySlot]:
         raise NotImplementedError

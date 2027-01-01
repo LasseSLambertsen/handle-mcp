@@ -1,4 +1,4 @@
-# 0028: Lidl is search, offers and receipts — no cart
+# 0028: Lidl is search, offers, receipts and the Lidl Plus list as cart
 
 ## The problem
 
@@ -23,11 +23,16 @@ and selected permanent lines, not the whole shelf.
   is Aabybro (Vestergade 2), a small store that does not carry every line, so
   `terms` and `delivery_info` name it and say a product here is not a promise
   it is on that shelf.
-- No cart. Whether the Lidl Plus shopping list syncs to a server at all is
-  uninvestigated (phase 3, an APK read like Netto's phase 1, only on the
-  human's word). `get_cart` and `set_cart_quantities` raise
-  `NotImplementedError`; the tools say so politely. Coupons are never
-  activated: that is a write on the account.
+- Phase 3, the cart is the Lidl Plus shopping list, on the human's word
+  (2027-01-01): an APK read found shopping-list.lidlplus.com, verified live
+  on the human's account. GET api/v4/lists?country=DK, POST creates a list,
+  GET .../lists/{id}/items reads lines, PATCH .../lists/{id} upserts lines
+  (Country and Store-Id headers; a line is free text {id, title, isChecked,
+  quantity, type: 1, lastUpdate}, and an update without a fresh lastUpdate
+  is silently ignored). The first Standard list is the cart; quantity 0
+  ticks a line off, as no single-line delete is verified. DELETE on a list
+  deletes the whole list and is never used. Coupons are never activated:
+  that is a write on the account.
 - Phase 2, receipts, prepared but not yet proven live: login is OAuth2
   authorization code with PKCE on Lidl's own page
   (`handle-mcp login lidl --app`, Country=DK, language=da-DK). Lidl only

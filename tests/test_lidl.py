@@ -89,7 +89,7 @@ def test_terms_and_delivery_info_name_aabybro():
     info = run(store.delivery_info())
     assert info.note and "Vestergade 2" in info.note
     with pytest.raises(NotImplementedError):
-        run(store.get_cart())
+        run(store.delivery_slots())
 
 
 def test_login_url_is_pkce_for_denmark():
@@ -265,3 +265,37 @@ def test_wait_for_callback_ignores_wrong_state(tmp_path):
 def test_handler_can_be_disabled(monkeypatch, tmp_path):
     monkeypatch.setenv("HANDLE_MCP_LIDL_NO_HANDLER", "1")
     assert register_scheme_handler(home=tmp_path) is None
+
+
+def test_cart_is_the_lidl_plus_list():
+    import json as _json
+
+    items = [
+        {"id": "i1", "title": "MILBONA Langtidsholdbar mælk", "quantity": 2, "isChecked": False},
+        {"id": "i2", "title": "Købt vare", "quantity": 1, "isChecked": True},
+    ]
+    written = {}
+
+    def handler(request):
+        url = str(request.url)
+        if url.endswith("/api/v4/lists?country=DK") or "/api/v4/lists?" in url:
+            return httpx.Response(200, json={"lists": [{"id": "L1", "type": "Standard"}]})
+        if url.endswith("/items?country=DK"):
+            return httpx.Response(200, json={"items": items})
+        if request.method == "PATCH":
+            written.update(_json.loads(request.content))
+            items[0]["quantity"] = written["items"][0]["quantity"]
+            return httpx.Response(200, json={"items": items})
+        if "lidl.dk/q/search" in url:
+            return httpx.Response(200, text=FIXTURE.read_text(encoding="utf-8"))
+        return httpx.Response(404)
+
+    store = LidlStore(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    store._session = {"access_token": "x"}
+    cart = run(store.get_cart())
+    assert [line.name for line in cart.lines] == ["MILBONA Langtidsholdbar mælk"]
+    assert cart.lines[0].quantity == 2
+    product = run(store.search("mælk"))[0]
+    result = run(store.set_quantities({product.id: 3}))[0]
+    assert result.ok and result.applied == 3
+    assert written["items"][0]["type"] == 1 and written["items"][0]["lastUpdate"]
