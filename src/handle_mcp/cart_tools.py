@@ -61,7 +61,7 @@ async def get_cart(
     store: Annotated[
         str | None,
         Field(
-            description='One store: "nemlig", "bilkatogo", "rema1000" or "netto". Leave out for all.'
+            description='One store: "nemlig", "bilkatogo", "rema1000", "netto" or "lidl". Leave out for all.'
         ),
     ] = None,
 ) -> dict:

@@ -42,7 +42,8 @@ src/handle_mcp/
   stores/<store>/<topic>.py   the store's mixins: nemlig/{offers,recipes,delivery,nutrition},
                               bilkatogo/{products,recipes,nutrition,algolia (the shared Algolia keys)},
                               rema1000/{auth,pickup,shopping_list,nutrition,recipes},
-                              netto/{auth (PKCE app login),shopping_list (the Netto+ list is the cart),receipts}
+                              netto/{auth (PKCE app login),shopping_list (the Netto+ list is the cart),receipts},
+                              lidl/{auth (PKCE app login),receipts}
 tests/             no network, no logins
 tests/snapshots/tools.json  every tool as the model sees it (name, description, args)
 docs/adr/          one short file per hard decision

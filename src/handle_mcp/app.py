@@ -38,7 +38,7 @@ MIN_PERSONS, MAX_PERSONS = 2, 12  # nemlig: 2-12
 
 # Arguments many tools share. The description is what the model reads about the argument.
 StoreName = Annotated[
-    str, Field(description='One store: "nemlig", "bilkatogo", "rema1000" or "netto".')
+    str, Field(description='One store: "nemlig", "bilkatogo", "rema1000", "netto" or "lidl".')
 ]
 StoreNames = Annotated[
     list[str] | None,
@@ -59,7 +59,8 @@ mcp = MCPServer(
     instructions=(
         "Tools for Danish grocery stores. You can search, compare "
         "baskets, find recipes, list delivery times and change cart quantities. Netto has no "
-        "delivery: its cart is the Netto+ shopping list. You can never order or pay: the human "
+        "delivery: its cart is the Netto+ shopping list. Lidl has no cart here: search, "
+        "offers and receipts only. You can never order or pay: the human "
         "always does that in the store or on the store's website. "
         "If the human is new or unsure what to ask, suggest, in their language: 'Vi har "
         "4.000 kr. til mad om måneden. Lav ugens madplan.' Before a meal plan, if you do not "

@@ -8,6 +8,8 @@
                                         For a headless machine or an AI agent with no terminal.
     handle-mcp login netto --app        logs in on Salling Group's own page in a browser
                                         (OAuth2 with PKCE); handle-mcp never sees the password
+    handle-mcp login lidl --app         logs in on Lidl's own page in a browser
+                                        (OAuth2 with PKCE); handle-mcp never sees the password
     handle-mcp logout nemlig            removes the login from the keychain and the file
     handle-mcp telemetry on|off|status  anonymous usage counts: off until you say yes (ADR 0014)
 
@@ -70,11 +72,11 @@ def run(args: list[str]) -> int:
         len(args) != 2
         or args[0] not in ("login", "logout")
         or args[1] not in registry.STORES
-        or (app and (args != ["login", "netto"] or from_env))
+        or (app and (args not in (["login", "netto"], ["login", "lidl"]) or from_env))
     ):
         _say(
             "Brug: handle-mcp login <butik> [--from-env]  eller  handle-mcp logout <butik>\n"
-            "Netto+ i browseren: handle-mcp login netto --app\n"
+            "App-login i browseren: handle-mcp login netto --app eller handle-mcp login lidl --app\n"
             f"Butikker: {known}\n"
             "Uden terminal: sæt HANDLE_<BUTIK>_EMAIL og HANDLE_<BUTIK>_PASSWORD, kør med --from-env\n"
             "Anonym tælling: handle-mcp telemetry on|off|status"
@@ -83,12 +85,12 @@ def run(args: list[str]) -> int:
     command, store = args
     if command == "logout":
         return _logout(store)
-    if from_env and store == "netto":  # no password login there: it can never work
-        _say("Netto+ har intet kodeords-login her. Kør: handle-mcp login netto --app")
+    if from_env and store in ("netto", "lidl"):  # no password login: it can never work
+        _say(f"{store} har intet kodeords-login her. Kør: handle-mcp login {store} --app")
         return 2
     if from_env:
         return _login_from_env(store)
-    if app or store == "netto":  # Netto+ has no password login here, only --app
+    if app or store in ("netto", "lidl"):  # app login only, no password here
         code = _login_app(store)
         if code == 0:
             _ask_telemetry()
@@ -114,7 +116,7 @@ def _login_picked() -> int:
         return 1
     codes: list[int] = []
     for store in picked:
-        codes.append(_login_app(store) if store == "netto" else _login(store, fancy=True))
+        codes.append(_login_app(store) if store in ("netto", "lidl") else _login(store, fancy=True))
         if codes[-1] == LEFT:  # Ctrl-C or nothing typed: the human is done, ask for no more
             break
     if 0 in codes:
@@ -163,13 +165,17 @@ def _login(store: str, fancy: bool) -> int:
 
 
 def _login_app(store: str) -> int:
-    """App login (Netto): the store prompts on this terminal, the password is typed
-    only on the store's own page. No keychain (a headless box): the config file."""
+    """App login (Netto, Lidl): the store prompts on this terminal, the password is
+    typed only on the store's own page. No keychain (a headless box): the config file."""
     instance = registry.STORES[store]()
 
     async def login_and_check() -> str:
         email = await instance.login_app()  # type: ignore[attr-defined]
-        await instance.get_cart()  # read the list back: the login really works
+        check = getattr(instance, "check_login", None)
+        if check is not None:  # a store with no cart to read (Lidl): its own check
+            await check()
+        else:
+            await instance.get_cart()  # read the list back: the login really works
         return email
 
     try:
