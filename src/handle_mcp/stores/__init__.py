@@ -198,9 +198,9 @@ def load_login(store: str, env: bool = True) -> dict:
 
     path = CONFIG_DIR / f"{store}.json"
     if not path.exists():
-        if store == "netto":  # no password login: --from-env can never work
+        if store in ("netto", "lidl"):  # no password login: --from-env can never work
             raise StoreError(
-                "Intet login til netto. Kør i en terminal: handle-mcp login netto --app"
+                f"Intet login til {store}. Kør i en terminal: handle-mcp login {store} --app"
                 + _leave_out(store)
             )
         raise StoreError(
@@ -216,7 +216,9 @@ def load_login(store: str, env: bool = True) -> dict:
     except ValueError:
         login = None
     if login is None:
-        again = "login netto --app" if store == "netto" else f"login {store} --from-env"
+        again = (
+            f"login {store} --app" if store in ("netto", "lidl") else f"login {store} --from-env"
+        )
         raise StoreError(f"{path} er ugyldig. Kør: handle-mcp {again}")
     return login
 
@@ -240,6 +242,7 @@ def expired(store: str) -> StoreError:
 
 
 from handle_mcp.stores.bilkatogo import BilkaStore
+from handle_mcp.stores.lidl import LidlStore
 from handle_mcp.stores.nemlig import NemligStore
 from handle_mcp.stores.netto import NettoStore
 from handle_mcp.stores.rema1000 import Rema1000Store
@@ -249,10 +252,12 @@ STORES: dict[str, type[Store]] = {
     "bilkatogo": BilkaStore,
     "rema1000": Rema1000Store,
     "netto": NettoStore,
+    "lidl": LidlStore,
 }
 LABELS = {
     "nemlig": "nemlig.com",
     "bilkatogo": "BilkaToGo",
     "rema1000": "REMA 1000",
     "netto": "Netto",
+    "lidl": "Lidl",
 }  # as a human reads them
