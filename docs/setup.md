@@ -18,6 +18,15 @@ uvx handle-mcp@latest login rema1000
 
 `login rema1000` then asks for your REMA 1000 stores: search by postcode, city or name, and pick one or more in the order you prefer. The choice is saved on your machine with the session; nothing is set at REMA. A store without Køb & Hent is fine: the first one with Køb & Hent gives the pickup times. With `--from-env`, set `HANDLE_REMA1000_STORE_ID` (store ids, comma-separated) for the server instead. REMA's access token lasts about an hour; the server renews it by itself with the saved session.
 
+If REMA 1000's bot check stops the webshop login, log in the way REMA's app does instead: on REMA's own page, in a browser window. handle-mcp never sees the password. It needs the optional `app-login` extra (Playwright) once:
+
+```sh
+uvx --from 'handle-mcp[app-login]@latest' playwright install chromium
+uvx --from 'handle-mcp[app-login]@latest' handle-mcp login rema1000 --app
+```
+
+From a clone: `uv sync --extra app-login`, then `uv run handle-mcp login rema1000 --app`. The session is saved like the web one (keychain, or the config file below when there is no keychain) and renewed by itself; the MCP server needs no browser afterwards ([ADR 0026](adr/0026-rema-app-login.md)).
+
 `handle-mcp logout <store>` removes it again. From a clone, use `uv run handle-mcp login nemlig`.
 
 Other ways, checked in this order:
@@ -68,3 +77,22 @@ Claude Desktop (`claude_desktop_config.json`):
 **Updates.** `@latest` runs the newest release from PyPI at each start, so store fixes reach you by themselves. Want to choose when to update? Put a version instead of `latest` in every command, e.g. `handle-mcp@1.5.2`, and change it when you want ([ADR 0008](adr/0008-install-the-latest-release.md)).
 
 Then ask: *"We have 4,000 kr a month for food. Plan this week's meals."* The first time it asks who eats, what you like and which store. Open the store's website to check the cart, choose a time and pay.
+
+**Keep app logins alive.** REMA 1000, Netto and Lidl app sessions renew themselves when used, but a login nobody touches for a while can expire for good. `handle-mcp keepalive` renews each saved app login before its access token ends (and skips stores with no login or a token that is not due yet, without calling them). Run it from a timer every 20 minutes on an always-on machine, for example with systemd:
+
+```ini
+# ~/.config/systemd/user/handle-mcp-keepalive.service
+[Service]
+ExecStart=/usr/bin/uvx handle-mcp@latest keepalive
+```
+
+```ini
+# ~/.config/systemd/user/handle-mcp-keepalive.timer
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=20min
+[Install]
+WantedBy=timers.target
+```
+
+Then `systemctl --user enable --now handle-mcp-keepalive.timer`. Cron works too: `*/20 * * * * uvx handle-mcp@latest keepalive`. Name one store to renew only that one: `handle-mcp keepalive netto`.

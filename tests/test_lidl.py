@@ -18,7 +18,13 @@ import pytest
 from handle_mcp import cli
 from handle_mcp.stores import STORES, StoreError
 from handle_mcp.stores.lidl import LidlStore, parse_page
-from handle_mcp.stores.lidl.auth import code_from_callback, login_url
+from handle_mcp.stores.lidl.auth import (
+    _handler_source,
+    code_from_callback,
+    login_url,
+    register_scheme_handler,
+    wait_for_callback,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "lidl" / "search-maelk.html"
 
@@ -234,3 +240,28 @@ def test_no_password_anywhere_in_lidl_store():
         assert "getpass" not in text
         assert "handle_lidl_password" not in text
     assert json.dumps({"ok": True})
+
+
+def test_scheme_handler_drops_callback_locally(tmp_path):
+    callback = tmp_path / "callback.txt"
+    handler = tmp_path / "handler.py"
+    handler.write_text(_handler_source(callback), encoding="utf-8")
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, str(handler),
+                    "com.lidlplus.app://callback?code=abc&state=xyz"], check=True)
+    assert callback.read_text(encoding="utf-8").endswith("code=abc&state=xyz")
+    assert wait_for_callback("xyz", home=tmp_path, timeout=5).endswith("state=xyz")
+    assert not callback.exists()  # consumed and deleted
+
+
+def test_wait_for_callback_ignores_wrong_state(tmp_path):
+    (tmp_path / "callback.txt").write_text(
+        "com.lidlplus.app://callback?code=evil&state=other", encoding="utf-8")
+    with pytest.raises(StoreError):
+        wait_for_callback("mine", home=tmp_path, timeout=1)
+
+
+def test_handler_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("HANDLE_MCP_LIDL_NO_HANDLER", "1")
+    assert register_scheme_handler(home=tmp_path) is None

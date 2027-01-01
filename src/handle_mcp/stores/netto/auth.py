@@ -15,6 +15,7 @@ import hashlib
 import json
 import secrets
 import sys
+import time
 import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -139,6 +140,8 @@ class NettoAuthMixin:
         for key in ("access_token", "refresh_token", "id_token"):
             if isinstance(data.get(key), str) and data[key]:
                 session[key] = data[key]
+        if isinstance(data.get("expires_in"), int | float) and data["expires_in"] > 0:
+            session["access_exp"] = str(int(time.time() + data["expires_in"]))
         session.setdefault("application_id", str(uuid.uuid4()))
         self._session = session
 
@@ -297,6 +300,24 @@ class NettoAuthMixin:
             )
             self._keep(data)
             save_session(self.name, self._email, self.session() or {}, env=False)
+
+    async def keepalive(self) -> bool | None:
+        """Renew before the access token ends, so an unused login does not die
+        waiting for a 401. True: renewed. False: not due yet. None: no login.
+        Run from a timer (docs/setup.md); refresh tokens rotate, so the new
+        one is saved at once by _refresh."""
+        if self._session is None:
+            self._load_saved()
+        if not self._session:
+            return None
+        try:
+            due = float(self._session.get("access_exp", 0)) - time.time() < 35 * 60
+        except ValueError:
+            due = True
+        if not due:
+            return False
+        await self._refresh()
+        return True
 
     async def _club(
         self, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None

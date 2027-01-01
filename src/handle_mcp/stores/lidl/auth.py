@@ -14,8 +14,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
+import queue
 import secrets
+import shutil
+import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
@@ -76,6 +84,179 @@ def login_url(verifier: str, state: str, nonce: str) -> str:
         quote_via=quote,
     )
     return f"{ACCOUNTS}/connect/authorize?{query}"
+
+
+SCHEME = "com.lidlplus.app"
+
+
+def _callback_home() -> Path:
+    """Where the one-shot scheme handler drops the callback. Local only."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "handle-mcp" / "lidl-callback"
+
+
+def _handler_source(callback_file: Path) -> str:
+    # The handler does exactly one thing: write the callback address it was
+    # handed to a private local file. No network, no parsing, no shell.
+    return (
+        "import os, sys\n"
+        f"target = {str(callback_file)!r}\n"
+        "if len(sys.argv) > 1:\n"
+        "    tmp = target + '.tmp'\n"
+        "    with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(sys.argv[1])\n"
+        "    try:\n"
+        "        os.chmod(tmp, 0o600)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    os.replace(tmp, target)\n"
+    )
+
+
+def register_scheme_handler(home: Path | None = None) -> Callable[[], None] | None:
+    """Claim the app scheme for this login only, so the browser hands the
+    callback straight to us instead of asking the human to copy it.
+
+    Lidl's server accepts no other redirect URI (localhost included), so
+    the app link itself cannot be avoided — but nobody has to fish the
+    code out of it by hand. Linux (.desktop + xdg-mime) and Windows
+    (HKCU protocol key) are supported; the previous handler, if any, is
+    restored by the returned cleanup. Returns None where claiming is not
+    possible (macOS needs an app bundle), and the paste fallback applies.
+    Set HANDLE_MCP_LIDL_NO_HANDLER=1 to skip claiming entirely."""
+    if os.environ.get("HANDLE_MCP_LIDL_NO_HANDLER"):
+        return None
+    home = home or _callback_home()
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        callback_file = home / "callback.txt"
+        callback_file.unlink(missing_ok=True)
+        handler = home / "handler.py"
+        handler.write_text(_handler_source(callback_file), encoding="utf-8")
+        if sys.platform.startswith("linux"):
+            return _register_linux(home, handler)
+        if sys.platform == "win32":
+            return _register_windows(handler)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _register_linux(home: Path, handler: Path) -> Callable[[], None] | None:
+    if not shutil.which("xdg-mime"):
+        return None
+    mime = f"x-scheme-handler/{SCHEME}"
+    previous = subprocess.run(
+        ["xdg-mime", "query", "default", mime], check=False, capture_output=True, text=True, timeout=10
+    ).stdout.strip()
+    apps = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "applications"
+    apps.mkdir(parents=True, exist_ok=True)
+    desktop = apps / "handle-mcp-lidl-callback.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\nType=Application\nName=handle-mcp Lidl login\n"
+        f'Exec="{sys.executable}" "{handler}" %u\n'
+        f"MimeType=x-scheme-handler/{SCHEME};\nNoDisplay=true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["xdg-mime", "default", desktop.name, mime], check=True, timeout=10)
+
+    def cleanup() -> None:
+        try:
+            if previous and previous != desktop.name:
+                subprocess.run(
+                    ["xdg-mime", "default", previous, mime], check=False, timeout=10, capture_output=True
+                )
+            desktop.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return cleanup
+
+
+def _register_windows(handler: Path) -> Callable[[], None] | None:
+    import winreg
+
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pythonw if pythonw.exists() else Path(sys.executable))
+    command = f'"{exe}" "{handler}" "%1"'
+    key_path = rf"Software\Classes\{SCHEME}"
+    previous: str | None = None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path + r"\shell\open\command") as key:
+            previous = winreg.QueryValue(key, None)
+    except OSError:
+        previous = None
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+        winreg.SetValue(key, None, winreg.REG_SZ, "URL:Lidl Plus callback")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(
+        winreg.HKEY_CURRENT_USER, key_path + r"\shell\open\command"
+    ) as key:
+        winreg.SetValue(key, None, winreg.REG_SZ, command)
+
+    def cleanup() -> None:
+        try:
+            if previous:
+                with winreg.CreateKey(
+                    winreg.HKEY_CURRENT_USER, key_path + r"\shell\open\command"
+                ) as key:
+                    winreg.SetValue(key, None, winreg.REG_SZ, previous)
+            else:
+                for sub in (r"\shell\open\command", r"\shell\open", r"\shell", ""):
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path + sub)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    return cleanup
+
+
+def _state_of(url: str) -> str:
+    parsed = urlparse(url.strip())
+    return (parse_qs(parsed.query).get("state") or [""])[0]
+
+
+def wait_for_callback(
+    state: str, home: Path | None = None, timeout: float = 600.0
+) -> str:
+    """Wait for the scheme handler to drop the callback, or for the human
+    to paste it. A callback whose state does not match this login attempt
+    is ignored, so a stray app link cannot inject a foreign code."""
+    home = home or _callback_home()
+    callback_file = home / "callback.txt"
+    pasted: queue.Queue[str] = queue.Queue()
+
+    def read_paste() -> None:
+        try:
+            line = sys.stdin.readline()
+        except (OSError, ValueError):
+            line = ""
+        if line.strip():
+            pasted.put(line.strip())
+
+    threading.Thread(target=read_paste, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            text = callback_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if text:
+            callback_file.unlink(missing_ok=True)
+            if _state_of(text) == state:
+                return text
+            _say("Callback med forkert state ignoreret; venter stadig på login…")
+        try:
+            return pasted.get_nowait()
+        except queue.Empty:
+            pass
+        time.sleep(0.3)
+    raise StoreError("Login tog for lang tid. Kør igen: handle-mcp login lidl --app")
 
 
 def code_from_callback(url: str) -> str:
@@ -145,6 +326,8 @@ class LidlAuthMixin:
         for key in ("access_token", "refresh_token", "id_token"):
             if isinstance(data.get(key), str) and data[key]:
                 session[key] = data[key]
+        if isinstance(data.get("expires_in"), int | float) and data["expires_in"] > 0:
+            session["access_exp"] = str(int(time.time() + data["expires_in"]))
         session["country"] = COUNTRY
         session["store"] = "Aabybro"
         self._session = session
@@ -155,12 +338,24 @@ class LidlAuthMixin:
         pastes the callback address back, and only tokens are kept. The
         returned label is not an email: none is collected."""
         verifier = _b64(secrets.token_bytes(64))
-        _say("Åbn denne adresse i din browser og log ind på Lidl Plus (kodeordet skriver")
-        _say("du kun på Lidls egen side, aldrig her eller i en chat):")
-        _say(login_url(verifier, secrets.token_urlsafe(16), secrets.token_urlsafe(16)))
-        _say("Efter login ender browseren på en com.lidlplus.app://-adresse, den ikke kan")
-        _say("åbne. Det er forventet: kopiér adressen (eller kun code=…-delen) hertil.")
-        pasted = _ask("Indsæt callback-adressen eller code=…: ")
+        state = secrets.token_urlsafe(16)
+        cleanup = register_scheme_handler()
+        try:
+            _say("Åbn denne adresse i din browser og log ind på Lidl Plus (kodeordet skriver")
+            _say("du kun på Lidls egen side, aldrig her eller i en chat):")
+            _say(login_url(verifier, state, secrets.token_urlsafe(16)))
+            if cleanup is not None:
+                _say("Efter login spørger browseren, om den må åbne com.lidlplus.app —")
+                _say("sig ja: så afleverer den koden direkte hertil, og du skal ikke kopiere")
+                _say("noget. Virker det ikke, kan du stadig indsætte callback-adressen her.")
+            else:
+                _say("Efter login ender browseren på en com.lidlplus.app://-adresse, den ikke kan")
+                _say("åbne. Det er forventet: kopiér adressen (eller kun code=…-delen) hertil.")
+            _say("Indsæt callback-adressen eller code=… (eller vent på browseren): ")
+            pasted = await asyncio.to_thread(wait_for_callback, state)
+        finally:
+            if cleanup is not None:
+                cleanup()
         code = code_from_callback(pasted)
         data = await self._token_call(
             {
@@ -222,6 +417,24 @@ class LidlAuthMixin:
             data = await self._token_call({"grant_type": "refresh_token", "refresh_token": refresh})
             self._keep(data)
             save_session(self.name, self._email, self.session() or {}, env=False)
+
+    async def keepalive(self) -> bool | None:
+        """Renew before the access token ends, so an unused login does not die
+        waiting for a 401. True: renewed. False: not due yet. None: no login.
+        Run from a timer (docs/setup.md); refresh tokens rotate, so the new
+        one is saved at once by _refresh."""
+        if self._session is None:
+            self._load_saved()
+        if not self._session:
+            return None
+        try:
+            due = float(self._session.get("access_exp", 0)) - time.time() < 35 * 60
+        except ValueError:
+            due = True
+        if not due:
+            return False
+        await self._refresh()
+        return True
 
     def _ticket_headers(self) -> dict[str, str]:
         session = self._session or {}
